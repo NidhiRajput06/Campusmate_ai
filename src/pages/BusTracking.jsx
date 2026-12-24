@@ -2,16 +2,15 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import { busRoutesData, campusLocations } from "../data/campusData";
 import { Play, Pause, RotateCcw, Info, Compass, Clock, User, AlertCircle } from "lucide-react";
 import Map from "../components/Map";
-import L from "leaflet";
-import "leaflet/dist/leaflet.css";
+import OpenLayersMap from "../components/maps/OpenLayersMap";
+import LeafletMap from "../components/maps/LeafletMap";
+import MapLibreMap from "../components/maps/MapLibreMap";
+import Tour360Modal from "../components/maps/Tour360Modal";
+import { get360TourInfo } from "../data/campusTourMap";
+import { calculateOSRMRoute } from "../utils/mapServices";
 
-// Fix Leaflet marker icon resolution bug in Vite/Webpack bundling
-delete L.Icon.Default.prototype._getIconUrl;
-L.Icon.Default.mergeOptions({
-  iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon-2x.png',
-  iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon.png',
-  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
-});
+// Lazy-load CesiumJS so 3D engine assets never bloat initial 2D load
+const Cesium3DMap = React.lazy(() => import("../components/maps/Cesium3DMap"));
 
 // Helper: Convert "07:15 AM" or "08:10" format into total minutes since midnight
 const timeToMinutes = (timeStr) => {
@@ -78,9 +77,7 @@ export default function BusTracking({
             setSelectedPickupStop(closestStop);
           }
           
-          if (mapInstance.current) {
-            mapInstance.current.setView([latitude, longitude], 14);
-          }
+          setZoomCmd((prev) => ({ type: "centerCoords", coords: [latitude, longitude], zoom: 14, seq: (prev?.seq || 0) + 1 }));
         },
         (_error) => {
           setGpsError("Location permission unavailable. Please select your pickup stop manually.");
@@ -152,6 +149,24 @@ export default function BusTracking({
 
   // Centralized geographic database of verified coordinates (Part 4)
   const VERIFIED_STOP_COORDINATES = {
+    // Verified Route 17 & MP corridor coordinates (all original entries preserved below)
+    "OBEDULLAH GANJ": [23.0011, 77.5819],
+    "OBAIDULLAGANJ": [23.0011, 77.5819],
+    "OBEDULLAGANJ": [23.0011, 77.5819],
+    "MADIDEEP": [23.0944, 77.5181],
+    "MANDIDEEP": [23.0944, 77.5181],
+    "SAMARDHA": [23.1125, 77.5085],
+    "INDUS": [23.1370, 77.4895],
+    "11 MILE": [23.1475, 77.4941],
+    "MISROD": [23.1683, 77.4584],
+    "VIDYA NAGAR": [23.1944, 77.4482],
+    "BAGH SEVANIYA": [23.2185, 77.4420],
+    "LNCT COLLEGE": [23.2520, 77.5186],
+    "LNCT UNIVERSITY": [23.2520, 77.5186],
+    "LN CITY": [23.2520, 77.5186],
+    "BHOPAL": [23.2599, 77.4126],
+    "VIDISHA": [23.5300, 77.8200],
+    "SIHORA": [23.4800, 80.1200],
     "NEVRI MANDIR": [23.2812, 77.3625],
     "LALGHATI": [23.2758, 77.3712],
     "KOH E FIZA": [23.2721, 77.3789],
@@ -384,208 +399,142 @@ export default function BusTracking({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRouteId, selectedPickupStop]);
 
-  // Leaflet map refs (Part 12 & 26)
-  const mapContainerRef = useRef(null);
-  const mapInstance = useRef(null);
-  const leafletRoutePolyline = useRef(null);
-  const leafletBusMarker = useRef(null);
-  const leafletStudentMarker = useRef(null);
-  const leafletDestinationMarker = useRef(null);
-  const leafletStopMarkers = useRef([]);
-  const lastFittedRouteId = useRef("");
-
+  // Shared map engine & OSRM road route state (drives OpenLayers, Leaflet & MapLibre equally)
+  const [mapEngine, setMapEngine] = useState("openlayers"); // "openlayers" | "leaflet" | "maplibre" | "cesium3d"
+  const [tourModalTargetId, setTourModalTargetId] = useState(null);
   const [activeMapMode, setActiveMapMode] = useState("mp");
   const [manualMapToggle, setManualMapToggle] = useState(false);
+  const [zoomCmd, setZoomCmd] = useState(null);
+  const [osrmCoordsLngLat, setOsrmCoordsLngLat] = useState([]);
+  const [osrmInfo, setOsrmInfo] = useState(null);
+  const [osrmError, setOsrmError] = useState("");
+  const lastOsrmKeyRef = useRef("");
 
-  // Initialize Leaflet map
+  const sendZoomCmd = useCallback((type, extra = {}) => {
+    setZoomCmd((prev) => ({ type, ...extra, seq: (prev?.seq || 0) + 1 }));
+  }, []);
+
+  const verifiedJourneyStops = React.useMemo(
+    () => getRouteCoordinates(journeyStops),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [journeyStops]
+  );
+
+  // Original predefined fallback line ([lng, lat][]) so route NEVER disappears if OSRM fails
+  const fallbackCoordsLngLat = React.useMemo(
+    () => getRoadPathGeometry(journeyStops).map((p) => [p[1], p[0]]),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [journeyStops]
+  );
+
+  // Fetch real OSRM road geometry whenever selected route or pickup stop changes
   useEffect(() => {
-    if (activeMapMode === "mp" && mapContainerRef.current && !mapInstance.current) {
-      try {
-        setMapError(false);
-        mapInstance.current = L.map(mapContainerRef.current, {
-          zoomControl: true,
-          scrollWheelZoom: true
-        }).setView([23.2599, 77.4126], 10);
+    if (!activeRoute || !journeyStops || journeyStops.length === 0) return;
 
-        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-          attribution: '© OpenStreetMap contributors'
-        }).addTo(mapInstance.current);
+    const key = `${activeRoute.routeId}::${selectedPickupStop}`;
+    if (lastOsrmKeyRef.current === key) return;
+    lastOsrmKeyRef.current = key;
 
-        // Turn off follow mode on manual map drag (Part 15)
-        mapInstance.current.on('dragstart', () => {
-          setIsFollowingBus(false);
+    setOsrmCoordsLngLat([]);
+    setOsrmInfo(null);
+    setOsrmError("");
+
+    if (verifiedJourneyStops.length < 2) return;
+
+    const controller = new AbortController();
+    const pts = verifiedJourneyStops.map((s) => ({ lat: s.latLng[0], lng: s.latLng[1] }));
+
+    calculateOSRMRoute(pts, "driving", { alternatives: false, signal: controller.signal })
+      .then((res) => {
+        const road = res && res[0];
+        if (!road?.geometry?.coordinates?.length) return;
+        setOsrmCoordsLngLat(road.geometry.coordinates);
+        setOsrmInfo({
+          distanceText: road.distanceText,
+          durationText: road.durationText,
         });
-      } catch (err) {
-        console.error("Leaflet initialization error:", err);
-        setMapError(true);
-      }
-    }
-
-    return () => {
-      if (mapInstance.current) {
-        mapInstance.current.remove();
-        mapInstance.current = null;
-        leafletRoutePolyline.current = null;
-        leafletBusMarker.current = null;
-        leafletStudentMarker.current = null;
-        leafletDestinationMarker.current = null;
-        leafletStopMarkers.current = [];
-      }
-    };
-  }, [activeMapMode, mapRetryCount]);
-
-  // Update Leaflet Route & Pins layer
-  useEffect(() => {
-    if (!mapInstance.current || activeMapMode !== "mp" || !activeRoute) return;
-
-    const map = mapInstance.current;
-
-    // Clear old markers
-    leafletStopMarkers.current.forEach(m => m.remove());
-    leafletStopMarkers.current = [];
-
-    if (leafletRoutePolyline.current) {
-      leafletRoutePolyline.current.remove();
-      leafletRoutePolyline.current = null;
-    }
-
-    const verifiedStops = getRouteCoordinates(journeyStops);
-    const roadPath = getRoadPathGeometry(journeyStops);
-
-    if (roadPath.length > 0) {
-      // Draw route path line (Part 6)
-      leafletRoutePolyline.current = L.polyline(roadPath, {
-        color: '#ea580c',
-        weight: 5,
-        opacity: 0.85
-      }).addTo(map);
-
-      // Draw all verified stop pins with special styling for selected pickup (Part 1 & 3)
-      const currentStopIdx = Math.floor(busProgress);
-      verifiedStops.forEach((vStop, index) => {
-        const isPickup = index === 0;
-        const stopMins = timeToMinutes(vStop.stopTime);
-        const isPassed = simulatedMinutes > stopMins;
-        const isCurrent = currentStopIdx === vStop.originalIndex;
-        const statusText = isPassed ? "✓ Passed" : isCurrent ? "🚌 Current" : "⏳ Upcoming";
-
-        const marker = L.circleMarker(vStop.latLng, {
-          radius: isPickup ? 8.5 : 5.5,
-          color: isPickup ? '#7c3aed' : '#ea580c',
-          fillColor: isPickup ? '#7c3aed' : '#ffffff',
-          fillOpacity: isPickup ? 0.5 : 1,
-          weight: 2
-        })
-        .bindPopup(`
-          📍 <strong>${vStop.stopName}</strong><br/><br/>
-          <strong>Scheduled Time:</strong> ${vStop.stopTime}<br/>
-          <strong>Route:</strong> Route ${activeRoute.routeNumber}<br/>
-          <strong>Status:</strong> ${statusText}
-        `)
-        .addTo(map);
-        leafletStopMarkers.current.push(marker);
+        setOsrmError("");
+      })
+      .catch((err) => {
+        if (err.name === "AbortError") return;
+        setOsrmError("Road routing unavailable right now — showing original predefined route.");
       });
 
-      // Fit map boundary once when selectedRouteId changes (Part 3)
-      if (lastFittedRouteId.current !== selectedRouteId) {
-        map.fitBounds(leafletRoutePolyline.current.getBounds(), { padding: [50, 50] });
-        lastFittedRouteId.current = selectedRouteId;
-      }
-    }
+    return () => controller.abort();
+  }, [activeRoute, journeyStops, verifiedJourneyStops, selectedPickupStop]);
 
-    // Place LNCT Campus Target Marker
-    if (leafletDestinationMarker.current) {
-      leafletDestinationMarker.current.remove();
-    }
-    leafletDestinationMarker.current = L.marker([23.2520, 77.5186])
-      .bindPopup('🏫 <strong>LNCT University Campus</strong>')
-      .addTo(map);
-
-    // Place Student Location Marker (Part 7 & 8)
-    if (leafletStudentMarker.current) {
-      leafletStudentMarker.current.remove();
-      leafletStudentMarker.current = null;
-    }
-
-    if (deviceLocation) {
-      leafletStudentMarker.current = L.marker(deviceLocation)
-        .bindPopup('📍 <strong>My Actual GPS Location</strong>')
-        .addTo(map);
-    } else {
-      const studentStop = verifiedStops.find(s => s.stopName.toUpperCase() === selectedPickupStop.toUpperCase());
-      if (studentStop) {
-        leafletStudentMarker.current = L.circleMarker(studentStop.latLng, {
-          radius: 8.5,
-          color: '#7c3aed',
-          fillColor: '#7c3aed',
-          fillOpacity: 0.4,
-          weight: 2
-        })
-        .bindPopup('📍 <strong>You are boarding here</strong>')
-        .addTo(map);
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeRoute, journeyStops, selectedPickupStop, activeMapMode, deviceLocation, simulatedMinutes, busProgress, selectedRouteId]);
-
-  // Center/zoom on selected pickup stop (Part 7)
-  useEffect(() => {
-    if (!mapInstance.current || activeMapMode !== "mp" || isPlaying) return;
-    const map = mapInstance.current;
-    const verifiedStops = getRouteCoordinates(activeRoute);
-    const studentStop = verifiedStops.find(s => s.stopName.toUpperCase() === selectedPickupStop.toUpperCase());
-    if (studentStop) {
-      map.setView(studentStop.latLng, 13);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedPickupStop, activeMapMode, isPlaying]);
+  const activeRouteCoordsLngLat =
+    osrmCoordsLngLat.length >= 2 ? osrmCoordsLngLat : fallbackCoordsLngLat;
+  const routeFitKey = `${activeRoute?.routeId || ""}::${selectedPickupStop}::${osrmCoordsLngLat.length > 0 ? "osrm" : "raw"}`;
 
   // Future-ready GPS Location Provider abstraction (Part 11)
   const getBusPosition = useCallback((routeId, progress) => {
-    const verifiedStops = getRouteCoordinates(journeyStops);
-    
-    if (verifiedStops.length === 0) {
-      return { 
-        lat: 23.2520, 
-        lng: 77.5186, 
-        heading: 0, 
-        speed: 0, 
-        currentStop: "Origin", 
-        nextStop: "LNCT Campus", 
-        timestamp: new Date().toISOString() 
+    const totalStops = journeyStops.length;
+    const progressFrac = Math.max(0, Math.min(1, progress / (totalStops - 1 || 1)));
+    const stopIdx = Math.min(Math.floor(progress), Math.max(0, totalStops - 1));
+    const currentStopName = journeyStops[stopIdx]?.name || "Origin";
+    const nextStopName =
+      stopIdx >= totalStops - 1 ? "Arrived" : journeyStops[stopIdx + 1]?.name || "LNCT Campus";
+
+    // Follow real OSRM road coordinates when available
+    if (osrmCoordsLngLat.length >= 2) {
+      const pProg = progressFrac * (osrmCoordsLngLat.length - 1);
+      const i = Math.min(Math.floor(pProg), osrmCoordsLngLat.length - 2);
+      const segFrac = pProg - i;
+      const p1 = osrmCoordsLngLat[i];
+      const p2 = osrmCoordsLngLat[i + 1];
+      const lng = p1[0] + (p2[0] - p1[0]) * segFrac;
+      const lat = p1[1] + (p2[1] - p1[1]) * segFrac;
+      const heading = Math.round((Math.atan2(p2[1] - p1[1], p2[0] - p1[0]) * 180) / Math.PI);
+      return {
+        lat,
+        lng,
+        heading,
+        speed: isPlaying ? 38 : 0,
+        currentStop: currentStopName,
+        nextStop: nextStopName,
+        timestamp: new Date().toISOString(),
       };
     }
 
-    const totalStops = journeyStops.length;
-    const progressFrac = progress / (totalStops - 1 || 1);
-    
-    const verifiedProgress = progressFrac * (verifiedStops.length - 1);
-    const idx = Math.min(Math.floor(verifiedProgress), verifiedStops.length - 1);
-    const finalIdx = verifiedStops.length - 1;
-    
-    if (idx >= finalIdx) {
-      const lastVerified = verifiedStops[finalIdx];
+    if (verifiedJourneyStops.length === 0) {
       return {
-        lat: lastVerified.latLng[0],
-        lng: lastVerified.latLng[1],
+        lat: 23.2520,
+        lng: 77.5186,
         heading: 0,
         speed: 0,
-        currentStop: lastVerified.stopName,
-        nextStop: "Arrived",
-        timestamp: new Date().toISOString()
+        currentStop: "Origin",
+        nextStop: "LNCT Campus",
+        timestamp: new Date().toISOString(),
       };
     }
 
-    const startStop = verifiedStops[idx];
-    const endStop = verifiedStops[idx + 1];
-    const segFrac = verifiedProgress - idx;
+    const vProg = progressFrac * (verifiedJourneyStops.length - 1);
+    const idx = Math.min(Math.floor(vProg), verifiedJourneyStops.length - 1);
+    const finalIdx = verifiedJourneyStops.length - 1;
+
+    if (idx >= finalIdx) {
+      const last = verifiedJourneyStops[finalIdx];
+      return {
+        lat: last.latLng[0],
+        lng: last.latLng[1],
+        heading: 0,
+        speed: 0,
+        currentStop: last.stopName,
+        nextStop: "Arrived",
+        timestamp: new Date().toISOString(),
+      };
+    }
+
+    const startStop = verifiedJourneyStops[idx];
+    const endStop = verifiedJourneyStops[idx + 1];
+    const segFrac = vProg - idx;
 
     const lat = startStop.latLng[0] + (endStop.latLng[0] - startStop.latLng[0]) * segFrac;
     const lng = startStop.latLng[1] + (endStop.latLng[1] - startStop.latLng[1]) * segFrac;
-
-    const dy = endStop.latLng[0] - startStop.latLng[0];
-    const dx = endStop.latLng[1] - startStop.latLng[1];
-    const heading = Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
+    const heading = Math.round(
+      (Math.atan2(endStop.latLng[0] - startStop.latLng[0], endStop.latLng[1] - startStop.latLng[1]) * 180) / Math.PI
+    );
 
     return {
       lat,
@@ -594,67 +543,12 @@ export default function BusTracking({
       speed: isPlaying ? 38 : 0,
       currentStop: startStop.stopName,
       nextStop: endStop.stopName,
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [journeyStops, isPlaying]);
+  }, [journeyStops, verifiedJourneyStops, osrmCoordsLngLat, isPlaying]);
 
   const busPos = getBusPosition(selectedRouteId, busProgress);
-
   const progressPercent = Math.max(0, Math.min(100, Math.round((busProgress / (journeyStops.length - 1 || 1)) * 100)));
-
-  // Update Leaflet traveling bus marker (smooth marker updates)
-  useEffect(() => {
-    if (!mapInstance.current || activeMapMode !== "mp" || !busPos) return;
-
-    if (leafletBusMarker.current) {
-      leafletBusMarker.current.remove();
-    }
-
-    const busHtml = `
-      <div style="transform: rotate(${busPos.heading || 0}deg); display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; cursor: pointer;">
-        <div style="position: absolute; width: 28px; height: 28px; border-radius: 50%; border: 1.5px dashed #ea580c; animation: spin 4s linear infinite;"></div>
-        <div style="width: 22px; height: 22px; border-radius: 50%; background: #ea580c; border: 2px solid white; display: flex; align-items: center; justify-content: center; font-size: 11px; box-shadow: 0 2px 5px rgba(0,0,0,0.35);">🚌</div>
-        <div style="position: absolute; top: -11px; left: 13px; width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-bottom: 7px solid #7c3aed;"></div>
-      </div>
-    `;
-
-    leafletBusMarker.current = L.marker([busPos.lat, busPos.lng], {
-      icon: L.divIcon({
-        html: busHtml,
-        className: "",
-        iconSize: [36, 36],
-        iconAnchor: [18, 18]
-      })
-    })
-    .bindPopup(`
-      🚌 <strong>Route ${activeRoute.routeNumber}</strong><br/><br/>
-      <strong>Current Location:</strong> ${busPos.currentStop}<br/>
-      <strong>Next Stop:</strong> ${busPos.nextStop}<br/>
-      <strong>Progress:</strong> ${progressPercent}%<br/>
-      <strong>Destination:</strong> LNCT Campus<br/>
-      <strong>Status:</strong> 🟢 Demo Live
-    `)
-    .addTo(mapInstance.current);
-
-    // Bind marker tap callback to open mobile bottom sheet (Part 25)
-    leafletBusMarker.current.on('click', () => {
-      setShowMobileBottomSheet(true);
-    });
-
-    // Camera follow bus mode with two-level zoom transition (Level 1 / Level 2)
-    if (isFollowingBus && mapInstance.current) {
-      const isInsideBhopal = busPos.lat >= 23.15 && busPos.lat <= 23.32 && busPos.lng >= 77.28 && busPos.lng <= 77.55;
-      const targetZoom = isInsideBhopal ? 13 : 10;
-      const currentZoom = mapInstance.current.getZoom();
-      
-      if (currentZoom !== targetZoom) {
-        mapInstance.current.setView([busPos.lat, busPos.lng], targetZoom);
-      } else {
-        mapInstance.current.panTo([busPos.lat, busPos.lng]);
-      }
-    }
-  }, [busProgress, activeRoute, activeMapMode, busPos, isFollowingBus, progressPercent]);
 
   // Simulation Clock frame update loop (Part 9)
   const requestRef = useRef();
@@ -1011,9 +905,7 @@ export default function BusTracking({
                   setActiveMapMode("mp"); // Go to regional map
                   setManualMapToggle(false);
                   setIsFollowingBus(true); // Automatically follow bus on track
-                  if (leafletRoutePolyline.current) {
-                    mapInstance.current.fitBounds(leafletRoutePolyline.current.getBounds(), { padding: [50, 50] });
-                  }
+                  sendZoomCmd("fitRoute");
                 }}
               >
                 🚌 Track My Bus
@@ -1023,9 +915,7 @@ export default function BusTracking({
                 style={{ flex: 1, padding: "10px", fontSize: "0.8rem", fontWeight: "bold" }}
                 onClick={() => {
                   setIsFollowingBus(true);
-                  if (mapInstance.current) {
-                    mapInstance.current.setView([busPos.lat, busPos.lng], 14);
-                  }
+                  sendZoomCmd("centerBus");
                 }}
               >
                 📍 Where Is My Bus?
@@ -1069,6 +959,30 @@ export default function BusTracking({
                 </button>
               </div>
 
+              {/* Map engine switcher — keeps selected route & stop across all 3 libraries */}
+              <div style={{ display: "flex", gap: "4px", background: "var(--bg-primary)", padding: "3px", borderRadius: "10px", border: "1px solid var(--border-color)", flexWrap: "wrap" }}>
+                {[
+                  { id: "openlayers", label: "OpenLayers" },
+                  { id: "leaflet", label: "Leaflet" },
+                  { id: "maplibre", label: "MapLibre" },
+                  { id: "cesium3d", label: "3D (Cesium)" },
+                ].map((eng) => (
+                  <button
+                    key={eng.id}
+                    type="button"
+                    className={`btn ${mapEngine === eng.id ? "btn-primary" : "btn-secondary"}`}
+                    style={{ padding: "3px 9px", fontSize: "0.68rem", border: "none", borderRadius: "7px" }}
+                    onClick={() => {
+                      setActiveMapMode("mp");
+                      setMapEngine(eng.id);
+                      setMapError(false);
+                    }}
+                  >
+                    {eng.label}
+                  </button>
+                ))}
+              </div>
+
               {/* simulated time clock (Part 9) */}
               <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.75rem", color: "var(--text-muted)", background: "var(--bg-primary)", padding: "4px 10px", borderRadius: "12px" }}>
                 <Clock size={12} />
@@ -1086,9 +1000,20 @@ export default function BusTracking({
                 border: "1px dashed var(--primary-color)"
               }}
             >
-              <h4 style={{ fontSize: "0.85rem", fontWeight: 800, marginBottom: "8px", color: "var(--text-primary)" }}>
-                🗺️ Your Journey Summary
-              </h4>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px", marginBottom: "8px" }}>
+                <h4 style={{ fontSize: "0.85rem", fontWeight: 800, margin: 0, color: "var(--text-primary)" }}>
+                  🗺️ Your Journey Summary {osrmInfo ? `• ${osrmInfo.distanceText} • ${osrmInfo.durationText} (Road)` : ""}
+                </h4>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: "4px 10px", fontSize: "0.7rem", gap: "4px" }}
+                  onClick={() => setTourModalTargetId(selectedDestination || "admin_office")}
+                >
+                  <Compass size={12} />
+                  <span>360° Campus Tour</span>
+                </button>
+              </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: "10px", fontSize: "0.75rem" }} className="mobile-stacked">
                 <div>
                   <span style={{ color: "var(--text-muted)", display: "block", fontSize: "0.65rem" }}>📍 Boarding Pickup</span>
@@ -1139,7 +1064,104 @@ export default function BusTracking({
                     </button>
                   </div>
                 ) : (
-                  <div ref={mapContainerRef} style={{ width: "100%", height: "100%", zIndex: 1 }} />
+                  <>
+                    {osrmError && (
+                      <div style={{ position: "absolute", bottom: "12px", left: "12px", right: "60px", zIndex: 600, background: "rgba(255, 251, 235, 0.96)", color: "#92400e", border: "1px solid #f59e0b", borderRadius: "8px", padding: "6px 10px", fontSize: "0.72rem", fontWeight: 600, pointerEvents: "none" }}>
+                        ⚠️ {osrmError}
+                      </div>
+                    )}
+                    {mapEngine === "openlayers" && (
+                      <OpenLayersMap
+                        key={`ol-${mapRetryCount}`}
+                        activeRoute={activeRoute}
+                        verifiedStops={verifiedJourneyStops}
+                        routeCoordsLngLat={activeRouteCoordsLngLat}
+                        osrmInfo={osrmInfo}
+                        busPos={busPos}
+                        progressPercent={progressPercent}
+                        selectedPickupStop={selectedPickupStop}
+                        deviceLocation={deviceLocation}
+                        simulatedMinutes={simulatedMinutes}
+                        busProgress={busProgress}
+                        isFollowingBus={isFollowingBus}
+                        onManualDrag={() => setIsFollowingBus(false)}
+                        onBusMarkerClick={() => setShowMobileBottomSheet(true)}
+                        routeFitKey={routeFitKey}
+                        zoomCmd={zoomCmd}
+                        onMapError={setMapError}
+                      />
+                    )}
+                    {mapEngine === "leaflet" && (
+                      <LeafletMap
+                        key={`lf-${mapRetryCount}`}
+                        activeRoute={activeRoute}
+                        verifiedStops={verifiedJourneyStops}
+                        routeCoordsLngLat={activeRouteCoordsLngLat}
+                        osrmInfo={osrmInfo}
+                        busPos={busPos}
+                        progressPercent={progressPercent}
+                        selectedPickupStop={selectedPickupStop}
+                        deviceLocation={deviceLocation}
+                        simulatedMinutes={simulatedMinutes}
+                        busProgress={busProgress}
+                        isFollowingBus={isFollowingBus}
+                        onManualDrag={() => setIsFollowingBus(false)}
+                        onBusMarkerClick={() => setShowMobileBottomSheet(true)}
+                        routeFitKey={routeFitKey}
+                        zoomCmd={zoomCmd}
+                        onMapError={setMapError}
+                      />
+                    )}
+                    {mapEngine === "maplibre" && (
+                      <MapLibreMap
+                        key={`ml-${mapRetryCount}`}
+                        activeRoute={activeRoute}
+                        verifiedStops={verifiedJourneyStops}
+                        routeCoordsLngLat={activeRouteCoordsLngLat}
+                        osrmInfo={osrmInfo}
+                        busPos={busPos}
+                        progressPercent={progressPercent}
+                        selectedPickupStop={selectedPickupStop}
+                        deviceLocation={deviceLocation}
+                        simulatedMinutes={simulatedMinutes}
+                        busProgress={busProgress}
+                        isFollowingBus={isFollowingBus}
+                        onManualDrag={() => setIsFollowingBus(false)}
+                        onBusMarkerClick={() => setShowMobileBottomSheet(true)}
+                        routeFitKey={routeFitKey}
+                        zoomCmd={zoomCmd}
+                        onMapError={setMapError}
+                      />
+                    )}
+                    {mapEngine === "cesium3d" && (
+                      <React.Suspense
+                        fallback={
+                          <div style={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", background: "#0f172a", color: "#e2e8f0", fontSize: "0.85rem", fontWeight: 700 }}>
+                            Loading 3D campus globe module...
+                          </div>
+                        }
+                      >
+                        <Cesium3DMap
+                          key={`cs-${mapRetryCount}`}
+                          activeRoute={activeRoute}
+                          verifiedStops={verifiedJourneyStops}
+                          routeCoordsLngLat={activeRouteCoordsLngLat}
+                          osrmInfo={osrmInfo}
+                          busPos={busPos}
+                          selectedPickupStop={selectedPickupStop}
+                          deviceLocation={deviceLocation}
+                          isFollowingBus={isFollowingBus}
+                          onManualDrag={() => setIsFollowingBus(false)}
+                          onBusMarkerClick={() => setShowMobileBottomSheet(true)}
+                          routeFitKey={routeFitKey}
+                          zoomCmd={zoomCmd}
+                          selectedDestinationObj={campusLocations.find((l) => l.id === selectedDestination) || null}
+                          onOpen360Tour={(locId) => setTourModalTargetId(locId)}
+                          onMapError={setMapError}
+                        />
+                      </React.Suspense>
+                    )}
+                  </>
                 )
               ) : (
                 <Map
@@ -1150,13 +1172,13 @@ export default function BusTracking({
               )}
 
               {/* Floating Map Controls (Part 16) */}
-              {activeMapMode === "mp" && mapInstance.current && (
+              {activeMapMode === "mp" && !mapError && (
                 <div 
                   style={{ 
                     position: "absolute", 
                     top: "16px", 
                     right: "16px", 
-                    zIndex: 999, 
+                    zIndex: 700, 
                     display: "flex", 
                     flexDirection: "column", 
                     gap: "8px", 
@@ -1169,14 +1191,14 @@ export default function BusTracking({
                   }}
                 >
                   <button 
-                    onClick={() => mapInstance.current.zoomIn()}
+                    onClick={() => sendZoomCmd("zoomIn")}
                     style={{ background: "none", border: "none", color: "white", cursor: "pointer", width: "32px", height: "32px", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "1.2rem", fontWeight: "bold" }}
                     title="Zoom In"
                   >
                     ＋
                   </button>
                   <button 
-                    onClick={() => mapInstance.current.zoomOut()}
+                    onClick={() => sendZoomCmd("zoomOut")}
                     style={{ background: "none", border: "none", color: "white", cursor: "pointer", width: "32px", height: "32px", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "1.2rem", fontWeight: "bold", borderBottom: "1px solid rgba(255,255,255,0.15)" }}
                     title="Zoom Out"
                   >
@@ -1190,11 +1212,7 @@ export default function BusTracking({
                     ⌖
                   </button>
                   <button 
-                    onClick={() => {
-                      if (leafletRoutePolyline.current) {
-                        mapInstance.current.fitBounds(leafletRoutePolyline.current.getBounds(), { padding: [50, 50] });
-                      }
-                    }}
+                    onClick={() => sendZoomCmd("fitRoute")}
                     style={{ background: "none", border: "none", color: "white", cursor: "pointer", width: "32px", height: "32px", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "1.1rem" }}
                     title="Fit Route"
                   >
@@ -1585,6 +1603,24 @@ export default function BusTracking({
         </div>
 
       </div>
+
+      {(() => {
+        const targetObj = tourModalTargetId
+          ? campusLocations.find((l) => l.id === tourModalTargetId)
+          : null;
+        const info = tourModalTargetId
+          ? get360TourInfo(tourModalTargetId, targetObj?.name || "LNCT University Campus")
+          : null;
+        return info ? (
+          <Tour360Modal
+            isOpen={Boolean(tourModalTargetId)}
+            onClose={() => setTourModalTargetId(null)}
+            locationName={targetObj?.name || "LNCT University Campus"}
+            tourUrl={info.url}
+            note={info.note}
+          />
+        ) : null;
+      })()}
 
       <style>{`
         .bus-tracking-layout {

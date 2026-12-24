@@ -1,6 +1,8 @@
-import React from "react";
+import React, { useState } from "react";
 import { campusLocations, campusEdges } from "../data/campusData";
-import { MapPin, Clock, Phone, ArrowLeft, Bot, Navigation } from "lucide-react";
+import { MapPin, Clock, Phone, ArrowLeft, Bot, Navigation, Compass } from "lucide-react";
+import Tour360Modal from "../components/maps/Tour360Modal";
+import { get360TourInfo } from "../data/campusTourMap";
 
 export default function LocationDetails({
   selectedLocationId,
@@ -11,8 +13,10 @@ export default function LocationDetails({
 }) {
   
   // Default to library if none selected (fallback prevention)
+  const [show360Modal, setShow360Modal] = useState(false);
   const activeId = selectedLocationId || "library";
   const location = campusLocations.find((loc) => loc.id === activeId);
+  const tourInfo = location ? get360TourInfo(location.id, location.name) : null;
 
   if (!location) {
     return (
@@ -96,7 +100,16 @@ export default function LocationDetails({
               </div>
             </div>
 
-            <div style={{ display: "flex", gap: "10px" }}>
+            <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
+              <button 
+                className="btn btn-secondary"
+                style={{ padding: "10px 16px", gap: "6px" }}
+                onClick={() => setShow360Modal(true)}
+              >
+                <Compass size={16} />
+                <span>360° View</span>
+              </button>
+
               <button 
                 className="btn btn-secondary"
                 style={{ padding: "10px 16px", gap: "6px" }}
@@ -206,6 +219,16 @@ export default function LocationDetails({
         </div>
 
       </div>
+
+      {tourInfo && (
+        <Tour360Modal
+          isOpen={show360Modal}
+          onClose={() => setShow360Modal(false)}
+          locationName={location.name}
+          tourUrl={tourInfo.url}
+          note={tourInfo.note}
+        />
+      )}
     </div>
   );
 }

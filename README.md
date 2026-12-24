@@ -48,30 +48,3 @@ CampusMate AI is a highly optimized, responsive student companion application de
 ### Prerequisites
 Make sure you have [Node.js](https://nodejs.org/) installed.
 
-### Steps
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/NidhiRajput06/Campusmate_ai.git
-   cd Campusmate_ai
-   ```
-2. **Install dependencies**:
-   ```bash
-   npm install
-   ```
-3. **Run the local development server**:
-   ```bash
-   npm run dev
-   ```
-   Open [http://localhost:5173/](http://localhost:5173/) in your web browser.
-
-4. **Run and expose on Local Network (for Phone/Tablet testing)**:
-   ```bash
-   npm run dev -- --host
-   ```
-   Connect your phone to the same Wi-Fi and enter the displayed network IP address (e.g. `http://192.168.1.9:5173/`).
-
-5. **Build for Production**:
-   ```bash
-   npm run build
-   ```
-   Outputs minified build bundles to the `/dist` directory.
